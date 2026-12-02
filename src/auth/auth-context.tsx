@@ -20,6 +20,7 @@ import {
   setBiometricPref,
 } from './token-store';
 import { authenticateBiometric, isBiometricAvailable } from './biometrics';
+import { isAuthRejection, withAuthDeadline } from './auth-deadline';
 import type { LoginResponse, MobileCapabilities, MobileUser, RefreshResponse } from './types';
 
 type AuthStatus = 'loading' | 'authenticated' | 'unauthenticated' | 'locked';
@@ -86,40 +87,49 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const refreshTokenRef = useRef<string | null>(null);
   const inFlightRefresh = useRef<Promise<string | null> | null>(null);
 
+  const authGeneration = useRef(0);
+
   async function clearSession() {
+    authGeneration.current++;
     refreshTokenRef.current = null;
-    await clearToken();
+    inFlightRefresh.current = null;
     setToken(null);
     setUser(null);
     setStatus('unauthenticated');
+    await clearToken();
   }
 
   // Troca silenciosa do access token usando o refresh (rotativo). Deduplicada:
-  // chamadas concorrentes esperam a mesma promessa. Em falha, encerra a sessão.
+  // chamadas concorrentes esperam a mesma promessa. Só rejeição de autenticação encerra a sessão.
   async function doRefresh(): Promise<string | null> {
     if (inFlightRefresh.current) return inFlightRefresh.current;
     const current = refreshTokenRef.current;
+    const generation = authGeneration.current;
     if (!current) return null;
 
-    inFlightRefresh.current = (async () => {
+    let request: Promise<string | null> | undefined;
+    request = (async () => {
       try {
         const res = await apiFetch<RefreshResponse>('/api/mobile/auth/refresh', {
           method: 'POST',
           body: { refreshToken: current },
         });
+        if (generation !== authGeneration.current) throw new Error('Validação de sessão cancelada.');
         refreshTokenRef.current = res.refreshToken;
         await saveAccessToken(res.token);
         await saveRefreshToken(res.refreshToken);
         setToken(res.token);
         return res.token;
-      } catch {
-        await clearSession();
+      } catch (error) {
+        if (!isAuthRejection(error)) throw error;
+        if (generation === authGeneration.current) await clearSession();
         return null;
       } finally {
-        inFlightRefresh.current = null;
+        if (inFlightRefresh.current === request) inFlightRefresh.current = null;
       }
     })();
-    return inFlightRefresh.current;
+    inFlightRefresh.current = request;
+    return request;
   }
 
   // Registra os handlers do client: refresh silencioso no 401 e, em último caso,
@@ -171,16 +181,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // access estiver expirado (via handler do client). Sucesso → authenticated.
   // Falha de AUTENTICAÇÃO (401/403) encerra a sessão; falha transitória de rede
   // NÃO desloga — devolve false e mantém o estado atual (o usuário pode repetir).
-  async function hydrateSession(): Promise<boolean> {
+  async function hydrateSession(throwTransient = false, generation = authGeneration.current): Promise<boolean> {
     try {
       const me = await apiFetch<MobileUser>('/api/mobile/me', { token: await getToken() });
+      if (generation !== authGeneration.current) return false;
       setUser(toSessionUser(me));
       setStatus('authenticated');
       return true;
     } catch (e) {
-      const authFailed = e instanceof ApiError && (e.status === 401 || e.status === 403);
+      if (generation !== authGeneration.current) return false;
+      const authFailed = isAuthRejection(e);
       // Em 401 o refresh handler já pode ter encerrado a sessão; garante o estado.
       if (authFailed && refreshTokenRef.current) await clearSession();
+      if (!authFailed && throwTransient) throw e;
       return false;
     }
   }
@@ -189,7 +202,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const ok = await authenticateBiometric('Desbloquear o Servus');
     if (!ok) return false;
     // Digital ok: restaura a sessão (refresh + /me) sem pedir senha.
-    return hydrateSession();
+    const generation = ++authGeneration.current;
+    return withAuthDeadline(() => hydrateSession(true, generation), () => {
+      if (generation === authGeneration.current) {
+        authGeneration.current++;
+        inFlightRefresh.current = null;
+      }
+    });
   };
 
   const setBiometric = async (enabled: boolean): Promise<boolean> => {

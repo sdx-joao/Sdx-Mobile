@@ -9,11 +9,25 @@ export function LockScreen() {
   const { unlock, signOut, user } = useAuth();
   const [busy, setBusy] = useState(true);
   const attempted = useRef(false);
+  const running = useRef(false);
+  const mounted = useRef(true);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
 
   const tryUnlock = async () => {
+    if (running.current) return;
+    running.current = true;
     setBusy(true);
-    await unlock();
-    setBusy(false);
+    setError(null);
+    try {
+      const ok = await unlock();
+      if (!ok && mounted.current) setError('Desbloqueio não concluído. Tente novamente ou entre com usuário e senha.');
+    } catch (failure) {
+      if (mounted.current) setError(failure instanceof Error ? failure.message : 'Falha ao confirmar a sessão. Tente novamente.');
+    } finally {
+      running.current = false;
+      if (mounted.current) setBusy(false);
+    }
   };
 
   // Pede a biometria automaticamente ao abrir.
@@ -35,6 +49,7 @@ export function LockScreen() {
         </Text>
       </View>
 
+      {error && <Text accessibilityRole="alert" style={{ color: '#fff', textAlign: 'center', lineHeight: 20 }}>{error}</Text>}
       <Pressable
         onPress={tryUnlock}
         disabled={busy}

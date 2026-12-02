@@ -1,4 +1,3 @@
-import { runNativeTransfer } from './native-transfer';
 const DEFAULT_API_URL = 'http://10.32.20.220:3000';
 const REQUEST_TIMEOUT_MS = 15000;
 
@@ -41,6 +40,16 @@ let refreshHandler: (() => Promise<string | null>) | null = null;
 
 export function setRefreshHandler(handler: (() => Promise<string | null>) | null) {
   refreshHandler = handler;
+}
+
+async function refreshWithDeadline(): Promise<string | null> {
+  if (!refreshHandler) return null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([refreshHandler(), new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new ApiError('Tempo limite ao renovar a sessão. Tente novamente.', 408, 'timeout')), REQUEST_TIMEOUT_MS);
+    })]);
+  } finally { if (timer) clearTimeout(timer); }
 }
 
 type FetchOptions = Omit<RequestInit, 'body'> & {
@@ -105,7 +114,7 @@ export async function apiFetch<T = unknown>(
   // UMA vez com o novo token. Só entra aqui se a chamada usava Bearer (o próprio
   // /refresh não manda token, então não entra em laço).
   if (res.status === 401 && token && refreshHandler) {
-    const newToken = await refreshHandler();
+    const newToken = await refreshWithDeadline();
     if (newToken) {
       res = await doFetch(url, body, newToken, headers, rest);
     }
@@ -133,7 +142,7 @@ export async function withMobileToken<T extends { status: number }>(
 ): Promise<T> {
   let response = await request(token);
   if (response.status === 401 && token && refreshHandler) {
-    const renewed = await runNativeTransfer({ cancelAsync: async () => {} }, () => refreshHandler!(), 15000);
+    const renewed = await refreshWithDeadline();
     if (renewed) response = await request(renewed);
   }
   if (response.status === 401 && token) notifyUnauthorized();
